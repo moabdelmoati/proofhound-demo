@@ -1,0 +1,7 @@
+{
+  "name": "proofhound-demo",
+  "version": "1.0.0",
+  "description": "A tiny Node.js utility library used to demo ProofHound in CI.",
+  "main": "index.js",
+  "license": "MIT"
+}
