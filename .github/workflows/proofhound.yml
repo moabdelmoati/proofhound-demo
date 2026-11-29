@@ -1,0 +1,131 @@
+# ProofHound: prove real vulnerabilities on every push and pull request.
+# Added by the ProofHound console (https://github.com/moabdelmoati/proofhound).
+#
+# This variant runs on a self-hosted runner labelled `proofhound` that already has ProofHound,
+# Docker and the model set up. The runner's .env file provides:
+#   PROOFHOUND_HOME      the ProofHound checkout (configs/, rules/)
+#   PROOFHOUND_PYTHON    the Python that has ProofHound installed
+#   MODEL_ENDPOINT       the served ProofHound model (default http://127.0.0.1:8000/v1)
+#   PROOFHOUND_FALLBACK_MODEL  optional model key used when that endpoint is down (e.g. cli-sonnet5)
+#
+# Pull requests from forks never run here: a public repository must not run strangers' code on
+# your own machine.
+
+name: ProofHound
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+
+jobs:
+  proofhound:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, proofhound]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2          # the parent commit is needed to find the changed functions
+
+      - name: Scan the commit with this runner's ProofHound
+        id: scan
+        shell: python
+        run: |
+          import json, os, re, subprocess, sys, urllib.request
+          ws = os.environ["GITHUB_WORKSPACE"]
+          home = os.environ.get("PROOFHOUND_HOME")
+          py = os.environ.get("PROOFHOUND_PYTHON") or sys.executable
+          if not home:
+              sys.exit("This runner has no ProofHound: set PROOFHOUND_HOME and PROOFHOUND_PYTHON in its .env file.")
+          endpoint = os.environ.get("MODEL_ENDPOINT") or "http://127.0.0.1:8000/v1"
+          try:
+              with urllib.request.urlopen(endpoint.rstrip("/") + "/models", timeout=3) as r:
+                  online = r.status == 200
+          except Exception:
+              online = False
+          model = "local-harness" if online else os.environ.get("PROOFHOUND_FALLBACK_MODEL", "")
+          sarif = os.path.join(ws, "proofhound.sarif")
+          if model:
+              cmd = [py, "-m", "proofhound.cli", "scan", "--repo", ws, "--commit", "HEAD",
+                     "--agent", "multi", "--model", model, "--sarif", sarif]
+              mode = "full"
+          else:
+              cmd = [py, "-m", "proofhound.cli", "analyze", "--repo", ws, "--commit", "HEAD", "--sarif", sarif]
+              mode = "sast-only"
+          print(f"Model endpoint {'online' if online else 'offline'}; mode={mode} model={model or '-'}", flush=True)
+          env = {**os.environ, "MODEL_ENDPOINT": endpoint, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1",
+                 "COLUMNS": "200"}  # rich would wrap the summary lines at 80 columns
+          proc = subprocess.run(cmd, cwd=home, env=env, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace")
+          out = proc.stdout + proc.stderr
+          # One PROOF line per confirmed finding, with the proof-of-concept input itself
+          proofs = []
+          m = re.search(r"Report: (\S+report\.json)", out)
+          if m:
+              try:
+                  report = json.load(open(os.path.join(home, m.group(1)), encoding="utf-8"))
+                  for res in report.get("results", []):
+                      if res.get("status") != "confirmed":
+                          continue
+                      for c in res.get("crashes", [])[:1]:
+                          try:
+                              with open(os.path.join(home, c["input_path"]), "rb") as fh:
+                                  poc = fh.read()[:200].decode("utf-8", "backslashreplace")
+                          except OSError:
+                              poc = "?"
+                          first = (c.get("stack_trace") or "").splitlines()[:1]
+                          proofs.append(f"PROOF {c.get('sink_location')}  {c.get('kind')}  reproduced "
+                                        f"{c.get('reproduced')}x  input: {poc!r}" + (f"  ({first[0]})" if first else ""))
+              except (OSError, ValueError, KeyError):
+                  pass
+          out += "\n" + "\n".join(proofs) + "\n"
+          print(out, flush=True)
+          with open(os.path.join(ws, "proofhound.log"), "w", encoding="utf-8") as f:
+              f.write(out)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"mode={mode}\nmodel={model}\n")
+          sys.exit(proc.returncode)
+
+      - name: Upload results to code scanning
+        if: always() && hashFiles('proofhound.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: proofhound.sarif
+          category: proofhound
+
+      - name: Comment on the pull request
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const log = fs.existsSync('proofhound.log') ? fs.readFileSync('proofhound.log', 'utf8') : '';
+            const mode = '${{ steps.scan.outputs.mode }}';
+            const model = '${{ steps.scan.outputs.model }}';
+            const labels = { 'local-harness': 'ProofHound 14B (local)', 'cli-opus5': 'Claude Opus 5', 'cli-sonnet5': 'Claude Sonnet 5' };
+            const lines = log.split('\n');
+            const summary = lines.filter(l => /Changed functions:/.test(l)).pop() || '';
+            let proven = lines.filter(l => l.startsWith('PROOF ')).map(l => l.slice(6));
+            if (!proven.length) proven = lines.filter(l => /^\[CONFIRMED\]/.test(l.trim())).map(l => l.trim());
+            const findings = lines.filter(l => /^\s+\[(low|medium|high|critical)\]/i.test(l));
+            const body = [
+              '## ProofHound security scan',
+              '',
+              mode === 'full'
+                ? `Full mode with **${labels[model] || model}**: SAST + an LLM-written fuzzing harness + Jazzer.js in Docker. A vulnerability is reported only when its crash reproduces.`
+                : 'SAST-only mode (no model available on the runner): these are candidates, not proven.',
+              '',
+              summary ? '```\n' + summary.trim() + '\n```' : '_No summary in the scan output._',
+              proven.length ? '### Proven vulnerabilities\n```\n' + proven.join('\n') + '\n```' : '',
+              !proven.length && findings.length ? '### Candidates\n```\n' + findings.slice(0, 20).join('\n') + '\n```' : '',
+              '',
+              `Details: [Security tab](https://github.com/${context.repo.owner}/${context.repo.repo}/security/code-scanning)`,
+            ].filter(Boolean).join('\n');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number, body,
+            });
